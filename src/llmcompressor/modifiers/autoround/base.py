@@ -28,6 +28,7 @@ from llmcompressor.core import Event, EventType, State
 from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.quantization.calibration import apply_calibration_status
 from llmcompressor.modifiers.quantization.quantization import QuantizationMixin
+from llmcompressor.utils.dev import get_main_device
 from llmcompressor.utils import targets_embeddings, untie_word_embeddings
 from llmcompressor.utils.pytorch import get_no_split_params
 
@@ -62,23 +63,51 @@ def _wrap_decoding_layer(layer: torch.nn.Module) -> _PretrainModelWrapper:
     return wrapped_model
 
 
+def _assign_tuning_device(module: torch.nn.Module, tuning_device: torch.device) -> int:
+    assigned = 0
+    for submodule in module.modules():
+        if any(True for _ in submodule.children()):
+            continue
+        if not any(True for _ in submodule.parameters(recurse=False)):
+            continue
+        submodule.tuning_device = tuning_device
+        assigned += 1
+
+    return assigned
+
+
+def _uses_multiple_devices(device_ids) -> bool:
+    if device_ids is None:
+        return False
+    if isinstance(device_ids, str):
+        return "," in device_ids
+    if isinstance(device_ids, (list, tuple, set)):
+        return len(device_ids) > 1
+    return False
+
+
 @contextmanager
 def suspend_offloading(model: nn.Module):
     """
     Temporarily suspend offloading, allow AutoRound to take over device movement
     """
+    from compressed_tensors.offload.module import (
+        offload_module as current_offload_module,
+        remove_module_offload as current_remove_module_offload,
+    )
+
     offloading_info = dict()
     for name, module in model.named_modules():
         offloading_info[name] = (
             get_execution_device(module),
             get_offloaded_device(module),
         )
-        remove_module_offload(module, onload_tensors=True)
+        current_remove_module_offload(module, onload_tensors=True)
 
     yield
 
     for name, module in model.named_modules():
-        offload_module(module, *offloading_info[name])
+        current_offload_module(module, *offloading_info[name])
 
 
 class AutoRoundModifier(Modifier, QuantizationMixin):
@@ -259,6 +288,7 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
         wrapped_model = _wrap_decoding_layer(decoding_layer)
         wrapped_model.name_or_path = state.model.name_or_path
         wrapped_model.config = state.model.config
+        accelerate_managed = getattr(state.model, "_llmc_skip_from_accelerate", False)
 
         # Build kwargs for AutoRound initialization
         ar_quant_scheme = self._mapping_config_to_autoround()
@@ -270,7 +300,6 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             "lr": self.lr,
             "enable_torch_compile": self.enable_torch_compile,
             "batch_size": self.batch_size,
-            "device_map": self.device_ids,
             "fp_layers": ",".join(fp_layers) if fp_layers else "",
         }
 
@@ -280,6 +309,34 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             align_module_device(decoding_layer),
             suspend_offloading(wrapped_model),
         ):
+            first_param = next(decoding_layer.parameters())
+            device = first_param.device
+            tuning_device = device
+            multi_device_tuning = _uses_multiple_devices(self.device_ids)
+            if accelerate_managed:
+                tuning_device = torch.device(get_main_device())
+
+            if accelerate_managed:
+                kwargs["device_map"] = self.device_ids if multi_device_tuning else str(tuning_device)
+            else:
+                kwargs["device_map"] = self.device_ids
+
+            logger.info(
+                "AutoRound tuning device={} original_param_device={} device_map={} accelerate_managed={}",
+                tuning_device,
+                device,
+                kwargs["device_map"],
+                accelerate_managed,
+            )
+
+            assigned_tuning_devices = _assign_tuning_device(decoding_layer, tuning_device)
+            logger.info(
+                "AutoRound assigned tuning_device={} to {} leaf modules in {}",
+                tuning_device,
+                assigned_tuning_devices,
+                decoding_layer._tmp_name,
+            )
+
             ar = AutoRound(
                 model=wrapped_model,
                 **kwargs,
@@ -287,23 +344,32 @@ class AutoRoundModifier(Modifier, QuantizationMixin):
             # TODO: configure layer-wise config based on self.resolved_config
             ar.configure_layer_config(enable_gguf_official_mixed=False)
             ar.batch_dim = 0
-            first_param = next(decoding_layer.parameters())
-            device = first_param.device
+
             cur_inputs = self._all_module_input[decoding_layer._tmp_name]
-            decoding_layer.tuning_device = device
+            decoding_layer.tuning_device = tuning_device
             # Leave offload for LLMC to handle if `device_ids` is not set
             auto_offload = False
-            if self.device_ids is not None:
+            if accelerate_managed and multi_device_tuning:
+                decoding_layer.to("cpu")
+                auto_offload = True
+            elif self.device_ids is not None and not accelerate_managed:
                 # When device_ids is set, we move decoding layer to CPU first,
                 # then the submodules will be re-dispatched by AutoRound.
                 decoding_layer.to("cpu")
                 auto_offload = True
 
+            logger.info(
+                "AutoRound quantize_block device={} auto_offload={} fp_layers_count={}",
+                tuning_device,
+                auto_offload,
+                len(fp_layers),
+            )
+
             q_input, _ = ar.quantize_block(
                 block=decoding_layer,
                 inputs=cur_inputs,
                 q_input=self._q_input,
-                device=str(device),
+                device=str(tuning_device),
                 auto_offload=auto_offload,
             )
             self._q_input = q_input

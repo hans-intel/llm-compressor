@@ -7,6 +7,13 @@ import torch
 import torch.nn as nn
 
 
+def _materialize_legacy_tensor(value) -> torch.Tensor:
+    tensor = getattr(value, "data", value)
+    if isinstance(tensor, torch.Tensor):
+        return tensor.detach()
+    return torch.as_tensor(tensor)
+
+
 class LinearExpert(nn.Module):
     """
     One MoE expert with separate gate / up / down projections.
@@ -83,6 +90,11 @@ class LinearExperts(nn.Module):
         """
         De-interleave fused gate_up weights/bias and copy into separate gate/up experts.
         """
+        legacy_gate_up_W = _materialize_legacy_tensor(legacy_gate_up_W)
+        legacy_gate_up_b = _materialize_legacy_tensor(legacy_gate_up_b)
+        legacy_down_W = _materialize_legacy_tensor(legacy_down_W)
+        legacy_down_b = _materialize_legacy_tensor(legacy_down_b)
+
         E, H, twoD = legacy_gate_up_W.shape
         assert E == self.num_experts
         D = twoD // 2
@@ -92,18 +104,35 @@ class LinearExperts(nn.Module):
             Wi = legacy_gate_up_W[i]  # [H, 2D]
             bi = legacy_gate_up_b[i]  # [2D]
 
-            Wg = Wi[:, 0::2].contiguous()  # [H, D]
-            Wu = Wi[:, 1::2].contiguous()  # [H, D]
+            if Wi.shape == (self.hidden_size, 2 * self.expert_dim):
+                Wg = Wi[:, 0::2].contiguous().t()
+                Wu = Wi[:, 1::2].contiguous().t()
+            elif Wi.shape == (2 * self.expert_dim, self.hidden_size):
+                Wg = Wi[0::2, :].contiguous()
+                Wu = Wi[1::2, :].contiguous()
+            elif Wi.shape == (self.expert_dim, 2 * self.hidden_size):
+                Wg = Wi[:, 0::2].contiguous()
+                Wu = Wi[:, 1::2].contiguous()
+            else:
+                raise ValueError(f"Unexpected gate_up weight shape: {tuple(Wi.shape)}")
+
             bg = bi[0::2].contiguous()  # [D]
             bu = bi[1::2].contiguous()  # [D]
 
             expert = self.experts[i]
-            expert.gate_proj.weight.copy_(Wg.t())
+            expert.gate_proj.weight.copy_(Wg)
             expert.gate_proj.bias.copy_(bg)
-            expert.up_proj.weight.copy_(Wu.t())
+            expert.up_proj.weight.copy_(Wu)
             expert.up_proj.bias.copy_(bu)
 
-            expert.down_proj.weight.copy_(legacy_down_W[i].t())
+            down_w = legacy_down_W[i]
+            if down_w.shape != expert.down_proj.weight.shape:
+                down_w = down_w.t()
+            if down_w.shape != expert.down_proj.weight.shape:
+                raise ValueError(
+                    f"Unexpected down_proj weight shape: {tuple(legacy_down_W[i].shape)}"
+                )
+            expert.down_proj.weight.copy_(down_w)
             expert.down_proj.bias.copy_(legacy_down_b[i])
 
     def forward(
@@ -192,6 +221,35 @@ def set_module_by_path(root: nn.Module, dotpath: str, new_module: nn.Module) -> 
     setattr(parent, parts[-1], new_module)
 
 
+def infer_expert_dim(experts: nn.Module) -> int:
+    if hasattr(experts, "gate_up_proj_blocks") and hasattr(experts, "gate_up_proj_scales"):
+        return getattr(experts, "intermediate_size")
+
+    explicit = getattr(experts, "expert_dim", None)
+    if explicit is not None:
+        return explicit
+
+    gate_up = getattr(experts, "gate_up_proj", None)
+    if gate_up is not None and hasattr(gate_up, "shape") and len(gate_up.shape) == 3:
+        _, dim0, dim1 = gate_up.shape
+        hidden_size = getattr(experts, "hidden_size")
+
+        if dim1 == 2 * hidden_size:
+            return dim0
+        if dim0 == hidden_size:
+            return dim1 // 2
+        if dim0 == 2 * hidden_size:
+            return dim0 // 2
+        if dim1 == hidden_size:
+            return dim0 // 2
+
+    intermediate = getattr(experts, "intermediate_size", None)
+    if intermediate is not None:
+        return intermediate
+
+    raise ValueError("Could not infer GPT-OSS expert dimension")
+
+
 def find_experts(model: nn.Module) -> List[ExpertMeta]:
     """
     Locate GPT-OSS MoE expert modules under model.model.layers[*].mlp.experts.
@@ -201,9 +259,7 @@ def find_experts(model: nn.Module) -> List[ExpertMeta]:
         experts = layer.mlp.experts
         device = next(experts.parameters(), torch.zeros(())).device
         dtype = next(experts.parameters(), torch.zeros(())).dtype
-        intermediate = getattr(experts, "expert_dim", None)
-        if intermediate is None:
-            intermediate = getattr(experts, "intermediate_size")
+        intermediate = infer_expert_dim(experts)
 
         metas.append(
             ExpertMeta(
@@ -249,10 +305,26 @@ def convert_model_for_quantization_gptoss(model: nn.Module) -> None:
             num_experts=meta.num_experts,
         ).to(device=meta.device, dtype=meta.dtype)
 
+        gate_up_proj = legacy.gate_up_proj
+        down_proj = legacy.down_proj
+        if hasattr(legacy, "gate_up_proj_blocks") and hasattr(legacy, "gate_up_proj_scales"):
+            from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+
+            gate_up_proj = convert_moe_packed_tensors(
+                legacy.gate_up_proj_blocks,
+                legacy.gate_up_proj_scales,
+                dtype=meta.dtype,
+            )
+            down_proj = convert_moe_packed_tensors(
+                legacy.down_proj_blocks,
+                legacy.down_proj_scales,
+                dtype=meta.dtype,
+            )
+
         new_exp.copy_from_fused_weights(
-            legacy_gate_up_W=legacy.gate_up_proj,
+            legacy_gate_up_W=gate_up_proj,
             legacy_gate_up_b=legacy.gate_up_proj_bias,
-            legacy_down_W=legacy.down_proj,
+            legacy_down_W=down_proj,
             legacy_down_b=legacy.down_proj_bias,
         )
 
