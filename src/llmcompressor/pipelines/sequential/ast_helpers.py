@@ -6,6 +6,7 @@ import sys
 import textwrap
 import traceback
 
+from loguru import logger
 import torch
 from compressed_tensors.utils import patch_attr
 
@@ -73,6 +74,14 @@ def autowrap_forward(module: torch.nn.Module, ignore: list[str]):
     code = compile(source, filename=filename, mode="exec")
     with append_autowrap_source_on_fail():
         exec(code, namespace)  # ensure ns of functions is the same ns as torch.fx.wrap
+
+    if "forward" not in namespace:
+        logger.bind(log_once=True).warning(
+            "Skipping autowrap for a wrapper-style forward that did not recompile "
+            "into a top-level `forward` symbol"
+        )
+        yield
+        return
 
     # enable better tracebacks if autowrapped code fails
     linecache.cache[filename] = (

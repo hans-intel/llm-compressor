@@ -25,6 +25,7 @@ GPUMemory = namedtuple("GPUMemory", ["id", "pct_used", "total"])
 class GPUType(Enum):
     nv = "nv"
     amd = "amd"
+    xpu = "xpu"
 
 
 def get_layer_size_mb(module: Module) -> float:
@@ -57,17 +58,25 @@ class CompressionLogger:
         self.module = module
         self.start_tick = None
         self.loss = None
-        self.gpu_type = GPUType.amd if torch.version.hip else GPUType.nv
+        self.gpu_type = self._detect_gpu_type(module)
 
         # Parse appropriate env var for visible devices to monitor
         # If env var is unset, default to all devices
         self.visible_ids = []
-        visible_devices_env_var = (
-            "CUDA_VISIBLE_DEVICES"
-            if self.gpu_type == GPUType.nv
-            else "AMD_VISIBLE_DEVICES"
-        )
+        if self.gpu_type == GPUType.nv:
+            visible_devices_env_var = "CUDA_VISIBLE_DEVICES"
+        elif self.gpu_type == GPUType.amd:
+            visible_devices_env_var = "AMD_VISIBLE_DEVICES"
+        else:
+            visible_devices_env_var = None
+
+        if visible_devices_env_var is None:
+            return
+
         visible_devices_str = os.environ.get(visible_devices_env_var, "")
+        if visible_devices_str.strip() == "":
+            return
+
         try:
             self.visible_ids = list(
                 map(
@@ -80,6 +89,21 @@ class CompressionLogger:
                 f"Could not parse {visible_devices_env_var}. "
                 "All devices will be monitored"
             )
+
+    @staticmethod
+    def _detect_gpu_type(module: torch.nn.Module) -> GPUType:
+        device_types = {
+            tensor.device.type
+            for tensor in list(module.parameters()) + list(module.buffers())
+        }
+
+        if "xpu" in device_types:
+            return GPUType.xpu
+        if torch.version.hip or "hip" in device_types:
+            return GPUType.amd
+        if hasattr(torch, "xpu") and torch.xpu.is_available() and not torch.cuda.is_available():
+            return GPUType.xpu
+        return GPUType.nv
 
     def set_loss(self, loss: float):
         self.loss = loss
@@ -115,6 +139,8 @@ class CompressionLogger:
     def get_GPU_memory_usage(self) -> List[GPUMemory]:
         if self.gpu_type == GPUType.amd:
             return self._get_GPU_usage_amd(self.visible_ids)
+        if self.gpu_type == GPUType.xpu:
+            return []
         else:
             return self._get_GPU_usage_nv(self.visible_ids)
 

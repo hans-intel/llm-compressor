@@ -40,6 +40,95 @@ __all__ = [
 ]
 
 
+TRACE_INPUT_DEFAULTS = {
+    "position_ids": None,
+    "inputs_embeds": None,
+    "labels": None,
+    "cache_position": None,
+    "past_key_values": None,
+    "use_cache": False,
+    "output_router_logits": False,
+    "logits_to_keep": 0,
+}
+
+
+def _infer_attention_mask(kwargs: dict[str, Any]) -> torch.Tensor | None:
+    input_ids = kwargs.get("input_ids")
+    if isinstance(input_ids, torch.Tensor):
+        return torch.ones_like(input_ids, dtype=torch.long)
+
+    inputs_embeds = kwargs.get("inputs_embeds")
+    if isinstance(inputs_embeds, torch.Tensor) and inputs_embeds.ndim >= 2:
+        return torch.ones(
+            inputs_embeds.shape[:2],
+            device=inputs_embeds.device,
+            dtype=torch.long,
+        )
+
+    for value in kwargs.values():
+        if isinstance(value, torch.Tensor) and value.ndim >= 2:
+            return torch.ones(
+                value.shape[:2],
+                device=value.device,
+                dtype=torch.long,
+            )
+
+    return None
+
+
+def _infer_labels(kwargs: dict[str, Any]) -> torch.Tensor | None:
+    input_ids = kwargs.get("input_ids")
+    if isinstance(input_ids, torch.Tensor):
+        return input_ids.clone()
+
+    attention_mask = kwargs.get("attention_mask")
+    if isinstance(attention_mask, torch.Tensor):
+        return torch.zeros_like(attention_mask, dtype=torch.long)
+
+    inputs_embeds = kwargs.get("inputs_embeds")
+    if isinstance(inputs_embeds, torch.Tensor) and inputs_embeds.ndim >= 2:
+        return torch.zeros(
+            inputs_embeds.shape[:2],
+            device=inputs_embeds.device,
+            dtype=torch.long,
+        )
+
+    for value in kwargs.values():
+        if isinstance(value, torch.Tensor) and value.ndim >= 2:
+            return torch.zeros(
+                value.shape[:2],
+                device=value.device,
+                dtype=torch.long,
+            )
+
+    return None
+
+
+def _move_value_to_device(value: Any, device: torch.device | None) -> Any:
+    if device is None:
+        return value
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device)
+    if isinstance(value, tuple):
+        return tuple(_move_value_to_device(v, device) for v in value)
+    if isinstance(value, list):
+        return [_move_value_to_device(v, device) for v in value]
+    if isinstance(value, dict):
+        return {k: _move_value_to_device(v, device) for k, v in value.items()}
+    return value
+
+
+@contextlib.contextmanager
+def unwrap_accelerate_for_trace(modules: set[Module] | list[Module]):
+    with contextlib.ExitStack() as stack:
+        for module in modules:
+            old_forward = getattr(module, "_old_forward", None)
+            if old_forward is None:
+                continue
+            stack.enter_context(patch_attr(module, "forward", old_forward))
+        yield
+
+
 @dataclass
 class Subgraph:
     """
@@ -69,9 +158,51 @@ class Subgraph:
             exec(self._code.src, self._code.globals)
 
         forward_fn = self._code.globals.get("forward")
+        forward_sig = inspect.signature(forward_fn)
+        model = args[0] if args else None
+        input_device = getattr(model, "_llmc_subgraph_input_device", None)
+        if input_device is not None:
+            args = (
+                args[:1]
+                + tuple(_move_value_to_device(value, input_device) for value in args[1:])
+            )
+            kwargs = {
+                name: _move_value_to_device(value, input_device)
+                for name, value in kwargs.items()
+            }
+        bound = forward_sig.bind_partial(*args, **kwargs)
+        for name, value in TRACE_INPUT_DEFAULTS.items():
+            if name in forward_sig.parameters:
+                bound.arguments.setdefault(name, value)
 
-        with append_autowrap_source_on_fail():
-            return forward_fn(*args, **kwargs)
+        attention_mask = _infer_attention_mask(bound.arguments)
+        if attention_mask is not None:
+            for name in forward_sig.parameters:
+                if "attention_mask" in name and bound.arguments.get(name) is None:
+                    bound.arguments[name] = attention_mask
+
+        labels = _infer_labels(bound.arguments)
+        if labels is not None:
+            for name in forward_sig.parameters:
+                if name == "labels" and bound.arguments.get(name) is None:
+                    bound.arguments[name] = labels
+
+        try:
+            with append_autowrap_source_on_fail():
+                return forward_fn(*bound.args, **bound.kwargs)
+        except Exception as exception:
+            bound_summary = {
+                name: (
+                    f"Tensor(shape={tuple(value.shape)}, dtype={value.dtype}, device={value.device})"
+                    if isinstance(value, torch.Tensor)
+                    else type(value).__name__
+                )
+                for name, value in bound.arguments.items()
+            }
+            message = "Compiled subgraph execution failed\n"
+            message += f"Bound arguments: {bound_summary}\n\n"
+            message += self._code.src
+            raise RuntimeError(message) from exception
 
     def submodules(self, model: Module, recurse: bool = False) -> set[Module]:
         nodes = self.graph.find_nodes(op="call_module")
@@ -108,6 +239,10 @@ def trace_subgraphs(
     # initialize arguments
     tracer = SequentialTracer(ancestors, offloaded)
     concrete_args = populate_concrete_args(model, sample_input)
+    if getattr(getattr(model, "config", None), "model_type", None) == "gpt_oss":
+        concrete_args["use_cache"] = False
+        concrete_args["past_key_values"] = None
+        concrete_args["output_router_logits"] = False
 
     with contextlib.ExitStack() as stack:
         # calibration context
@@ -120,6 +255,11 @@ def trace_subgraphs(
 
         # autowrap forwards
         stack.enter_context(autowrap_forwards(ancestors, ignore))
+
+        # accelerate wraps forward with hook logic that is not FX-traceable when
+        # proxy objects flow through *args/**kwargs. Temporarily unwrap to the
+        # original forwards during tracing only.
+        stack.enter_context(unwrap_accelerate_for_trace(model.modules()))
 
         # avoid bug where pytorch cannot handle wrapped root functions
         unwrapped = inspect.unwrap(model.forward).__get__(model)
@@ -222,7 +362,8 @@ def populate_concrete_args(model: Module, sample_input: dict) -> dict:
         concrete args
     :return: dictionary mapping concrete argument names to their default values
     """
-    sig = inspect.signature(model.forward)
+    forward = inspect.unwrap(model.forward)
+    sig = inspect.signature(forward)
 
     concrete_args = {}
     for parameter in sig.parameters.values():
@@ -234,6 +375,8 @@ def populate_concrete_args(model: Module, sample_input: dict) -> dict:
             value = dict()
         elif parameter.name == "use_cache":
             value = False
+        elif parameter.name == "past_key_values":
+            value = None
         else:
             value = parameter.default
 

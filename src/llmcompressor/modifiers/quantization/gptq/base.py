@@ -301,8 +301,11 @@ class GPTQModifier(Modifier, QuantizationMixin):
             name = self._module_names[module]
             num_samples = self._num_samples[module]
             quant_args = getattr_chain(module, "quantization_scheme.weights")
+            execution_device = get_execution_device(module)
 
-            logger.info(f"Quantizing {name} using {num_samples} samples")
+            logger.info(
+                f"Quantizing {name} using {num_samples} samples on device={execution_device}"
+            )
             with (
                 torch.no_grad(),
                 align_module_device(module),

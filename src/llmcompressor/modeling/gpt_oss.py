@@ -1,10 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Iterable, List, Optional
 
 import torch
 import torch.nn as nn
+from compressed_tensors.utils import align_module_device
+from loguru import logger
+
+
+class UninitializedLinear(nn.Linear):
+    def reset_parameters(self) -> None:
+        # The GPT-OSS conversion path overwrites all weights and biases.
+        # Skip default initialization to avoid spending minutes on unused init.
+        return
 
 
 class LinearExpert(nn.Module):
@@ -19,26 +28,55 @@ class LinearExpert(nn.Module):
     """
 
     def __init__(
-        self, hidden_size: int, intermediate_size: int, alpha: float, limit: float
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        alpha: float,
+        limit: float,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
     ):
         super().__init__()
         self.alpha = alpha
         self.limit = limit
 
-        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=True)
-        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=True)
-        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=True)
+        self.gate_proj = UninitializedLinear(
+            hidden_size,
+            intermediate_size,
+            bias=True,
+            device=device,
+            dtype=dtype,
+        )
+        self.up_proj = UninitializedLinear(
+            hidden_size,
+            intermediate_size,
+            bias=True,
+            device=device,
+            dtype=dtype,
+        )
+        self.down_proj = UninitializedLinear(
+            intermediate_size,
+            hidden_size,
+            bias=True,
+            device=device,
+            dtype=dtype,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate = self.gate_proj(x)
-        up = self.up_proj(x)
+        with align_module_device(self.gate_proj):
+            gate = self.gate_proj(x)
+
+        with align_module_device(self.up_proj):
+            up = self.up_proj(x)
 
         gate = gate.clamp(max=self.limit)
         up = up.clamp(min=-self.limit, max=self.limit)
 
         glu = gate * torch.sigmoid(self.alpha * gate)
         act = (up + 1) * glu
-        return self.down_proj(act)
+        with align_module_device(self.down_proj):
+            return self.down_proj(act)
 
 
 class LinearExperts(nn.Module):
@@ -57,6 +95,9 @@ class LinearExperts(nn.Module):
         num_experts: int,
         alpha: float = 1.702,
         limit: float = 7.0,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
     ):
         super().__init__()
         self.hidden_size = hidden_size
@@ -67,7 +108,14 @@ class LinearExperts(nn.Module):
 
         self.experts = nn.ModuleList(
             [
-                LinearExpert(hidden_size, intermediate_size, alpha, limit)
+                LinearExpert(
+                    hidden_size,
+                    intermediate_size,
+                    alpha,
+                    limit,
+                    device=device,
+                    dtype=dtype,
+                )
                 for _ in range(num_experts)
             ]
         )
@@ -192,12 +240,20 @@ def set_module_by_path(root: nn.Module, dotpath: str, new_module: nn.Module) -> 
     setattr(parent, parts[-1], new_module)
 
 
-def find_experts(model: nn.Module) -> List[ExpertMeta]:
+def find_experts(
+    model: nn.Module,
+    target_layer_indices: Iterable[int] | None = None,
+) -> List[ExpertMeta]:
     """
     Locate GPT-OSS MoE expert modules under model.model.layers[*].mlp.experts.
     """
     metas: List[ExpertMeta] = []
+    target_layer_index_set = (
+        set(target_layer_indices) if target_layer_indices is not None else None
+    )
     for li, layer in enumerate(model.model.layers):
+        if target_layer_index_set is not None and li not in target_layer_index_set:
+            continue
         experts = layer.mlp.experts
         device = next(experts.parameters(), torch.zeros(())).device
         dtype = next(experts.parameters(), torch.zeros(())).dtype
@@ -218,7 +274,10 @@ def find_experts(model: nn.Module) -> List[ExpertMeta]:
     return metas
 
 
-def convert_model_for_quantization_gptoss(model: nn.Module) -> None:
+def convert_model_for_quantization_gptoss(
+    model: nn.Module,
+    target_layer_indices: Iterable[int] | None = None,
+) -> None:
     """
     In-place conversion of a GPT-OSS model:
 
@@ -227,7 +286,73 @@ def convert_model_for_quantization_gptoss(model: nn.Module) -> None:
       parameters (gate_proj, up_proj, down_proj), which play nicely
       with LLM Compressor W4A8 quantization.
     """
-    metas = find_experts(model)
+
+    try:
+        from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+    except ImportError:
+        convert_moe_packed_tensors = None
+
+    def resolve_legacy_tensor(
+        legacy: nn.Module,
+        module_path: str,
+        name: str,
+    ) -> torch.Tensor:
+        tensor = getattr(legacy, name)
+        if isinstance(tensor, torch.Tensor) and tensor.device.type != "meta":
+            return tensor
+
+        hf_hook = getattr(legacy, "_hf_hook", None)
+        weights_map = getattr(hf_hook, "weights_map", None)
+        full_name = f"{module_path}.{name}"
+
+        if convert_moe_packed_tensors is not None and name in {
+            "gate_up_proj",
+            "down_proj",
+        }:
+            blocks_name = f"{name}_blocks"
+            scales_name = f"{name}_scales"
+            full_blocks_name = f"{module_path}.{blocks_name}"
+            full_scales_name = f"{module_path}.{scales_name}"
+            blocks = getattr(legacy, blocks_name, None)
+            scales = getattr(legacy, scales_name, None)
+            if weights_map is not None:
+                if not isinstance(blocks, torch.Tensor) or blocks.device.type == "meta":
+                    try:
+                        blocks = weights_map[full_blocks_name]
+                    except KeyError:
+                        try:
+                            blocks = weights_map[blocks_name]
+                        except KeyError:
+                            blocks = blocks
+                if not isinstance(scales, torch.Tensor) or scales.device.type == "meta":
+                    try:
+                        scales = weights_map[full_scales_name]
+                    except KeyError:
+                        try:
+                            scales = weights_map[scales_name]
+                        except KeyError:
+                            scales = scales
+
+            if isinstance(blocks, torch.Tensor) and isinstance(scales, torch.Tensor):
+                if torch.is_floating_point(blocks):
+                    blocks = blocks.to(torch.uint8)
+                if torch.is_floating_point(scales):
+                    scales = scales.to(torch.uint8)
+                return convert_moe_packed_tensors(blocks, scales, dtype=torch.bfloat16)
+
+        if weights_map is not None:
+            try:
+                resolved = weights_map[full_name]
+            except KeyError:
+                resolved = weights_map[name]
+            if isinstance(resolved, torch.Tensor):
+                return resolved
+
+        raise RuntimeError(
+            f"Unable to materialize GPT-OSS expert tensor '{name}' from {legacy.__class__.__name__}"
+        )
+
+    metas = find_experts(model, target_layer_indices=target_layer_indices)
     for meta in metas:
         legacy = get_module_by_path(model, meta.path)
 
@@ -243,17 +368,57 @@ def convert_model_for_quantization_gptoss(model: nn.Module) -> None:
         ):
             continue
 
+        try:
+            legacy_gate_up_W = resolve_legacy_tensor(
+                legacy,
+                meta.path,
+                "gate_up_proj",
+            )
+            legacy_gate_up_b = resolve_legacy_tensor(
+                legacy,
+                meta.path,
+                "gate_up_proj_bias",
+            )
+            legacy_down_W = resolve_legacy_tensor(
+                legacy,
+                meta.path,
+                "down_proj",
+            )
+            legacy_down_b = resolve_legacy_tensor(
+                legacy,
+                meta.path,
+                "down_proj_bias",
+            )
+        except Exception as exc:
+            if getattr(model, "_llmc_skip_unmaterializable_expert_layers", False):
+                logger.warning(
+                    "Skipping GPT-OSS expert conversion for {} because fused expert "
+                    "tensors could not be materialized from the current offload map: {}",
+                    meta.path,
+                    exc,
+                )
+                continue
+            raise
+
+        execution_device = legacy_gate_up_W.device
+        if execution_device.type == "meta":
+            execution_device = torch.device("cpu")
+
+        execution_dtype = legacy_gate_up_W.dtype
+
         new_exp = LinearExperts(
             hidden_size=meta.hidden_size,
             intermediate_size=meta.intermediate_size,
             num_experts=meta.num_experts,
-        ).to(device=meta.device, dtype=meta.dtype)
+            device=execution_device,
+            dtype=execution_dtype,
+        )
 
         new_exp.copy_from_fused_weights(
-            legacy_gate_up_W=legacy.gate_up_proj,
-            legacy_gate_up_b=legacy.gate_up_proj_bias,
-            legacy_down_W=legacy.down_proj,
-            legacy_down_b=legacy.down_proj_bias,
+            legacy_gate_up_W=legacy_gate_up_W,
+            legacy_gate_up_b=legacy_gate_up_b,
+            legacy_down_W=legacy_down_W,
+            legacy_down_b=legacy_down_b,
         )
 
         set_module_by_path(model, meta.path, new_exp)

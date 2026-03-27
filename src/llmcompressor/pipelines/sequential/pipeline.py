@@ -95,7 +95,11 @@ class SequentialPipeline(CalibrationPipeline):
         session = active_session()
 
         # prepare model for sequential onloading
-        onload_device = get_main_device()
+        onload_device = getattr(
+            model,
+            "_llmc_sequential_onload_device",
+            getattr(model, "_llmc_subgraph_input_device", get_main_device()),
+        )
         offload_device = torch.device(dataset_args.sequential_offload_device)
         dispatch_for_sequential(model, onload_device)
 
@@ -175,6 +179,13 @@ class SequentialPipeline(CalibrationPipeline):
                             if subgraph_index < num_subgraphs - 1:
                                 activations.update(batch_idx, output)
                                 activations.delete(batch_idx, subgraph.consumed_names)
+
+                    max_subgraphs = getattr(model, "_llmc_max_sequential_subgraphs", None)
+                    if max_subgraphs is not None and subgraph_index + 1 >= max_subgraphs:
+                        break
+
+                    if getattr(model, "_llmc_stop_after_first_propagation", False):
+                        break
 
             # redundant, finish any remaining compression
             LifecycleCallbacks.calibration_epoch_end()
