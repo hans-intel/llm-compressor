@@ -24,6 +24,36 @@ from llmcompressor.transformers.utils.helpers import infer_recipe_from_model_pat
 __all__ = ["modify_save_pretrained"]
 
 
+def _is_accelerate_managed(model: torch.nn.Module) -> bool:
+    if getattr(model, "_llmc_skip_from_accelerate", False):
+        return True
+
+    if hasattr(model, "hf_device_map"):
+        return True
+
+    for module in model.modules():
+        if hasattr(module, "_hf_hook"):
+            return True
+
+    return False
+
+
+def _needs_explicit_offloaded_state_dict(model: torch.nn.Module) -> bool:
+    for module in model.modules():
+        if hasattr(module, "_hf_hook"):
+            return True
+
+    for tensor in model.parameters():
+        if tensor.device.type == "meta":
+            return True
+
+    for tensor in model.buffers():
+        if tensor.device.type == "meta":
+            return True
+
+    return False
+
+
 def modify_save_pretrained(model: PreTrainedModel):
     """
     Overrides a PreTrainedModel's save_pretrained() method with a wrapped version that
@@ -89,14 +119,32 @@ def modify_save_pretrained(model: PreTrainedModel):
             if compressor is not None:
                 compressor.compress_model(model)
 
-            # convert to accelerate offloaded for optimal saving with transformers
-            to_accelerate(model)
+            accelerate_managed = _is_accelerate_managed(model)
+            if accelerate_managed:
+                logger.info(
+                    "skipping to_accelerate conversion for accelerate-managed model save"
+                )
+            else:
+                # convert to accelerate offloaded for optimal saving with transformers
+                to_accelerate(model)
+
+            state_dict = kwargs.pop("state_dict", None)
+            if (
+                state_dict is None
+                and not accelerate_managed
+                and _needs_explicit_offloaded_state_dict(model)
+            ):
+                logger.info(
+                    "building explicit CPU state_dict for offloaded model save to avoid meta tensor shards"
+                )
+                state_dict = get_state_dict_offloaded_model(model)
 
             if is_rank0():
                 # save (compressed) model structure
                 original_save_pretrained.__get__(model, model_class)(
                     save_directory,
                     safe_serialization=safe_serialization,
+                    state_dict=state_dict,
                     **kwargs,
                 )
 
@@ -111,7 +159,8 @@ def modify_save_pretrained(model: PreTrainedModel):
                 copy_python_files_from_model_cache(model, save_directory)
 
             # convert back from accelerate to restore model to original form
-            from_accelerate(model)
+            if not accelerate_managed:
+                from_accelerate(model)
 
         save_pretrained_wrapper._overridden = True
         return save_pretrained_wrapper
